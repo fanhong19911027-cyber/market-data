@@ -1,0 +1,22 @@
+[
+  {
+    "name": "安井12月+44%",
+    "point": 44,
+    "confidence": 0.65,
+    "created": "2026-07-30",
+    "verify_date": "2027-07-28",
+    "conditions": "PEG<1 + 利润>股价 + 威科夫SOS",
+    "verified": false,
+    "actual": null
+  },
+  {
+    "name": "沪深300年末5120",
+    "point": 5120,
+    "confidence": 0.55,
+    "created": "2026-07-30",
+    "verify_date": "2026-12-31",
+    "conditions": "信用触底 + 政策温和 + 真货拉动",
+    "verified": false,
+    "actual": null
+  }
+]
