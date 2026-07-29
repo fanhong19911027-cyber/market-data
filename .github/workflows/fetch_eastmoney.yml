@@ -1,0 +1,153 @@
+name: 全量数据采集（绕过公司防火墙）
+on:
+  schedule:
+    - cron: '30 9 * * 1-5'  # 工作日北京时间17:30
+  workflow_dispatch:  # 手动触发
+
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install akshare requests pandas
+
+      - name: 全量数据采集
+        run: |
+          python << 'PYEOF'
+          import akshare as ak, json, os, requests
+          from datetime import datetime, timedelta
+
+          data = {
+            "date": datetime.now().isoformat(),
+            "etfs": {},
+            "flows": {},
+            "pe_history": {},
+            "northbound": {},
+            "margin": {},
+            "macro": {}
+          }
+
+          # ====== 1. ETF每日份额（东财API） ======
+          etf_codes = ['159928','515710','513070','159558','588000','159992','159540','159667']
+          for code in etf_codes:
+              try:
+                  df = ak.fund_etf_share_em(symbol=code)
+                  last = df.iloc[-1]
+                  prev = df.iloc[-2] if len(df) > 1 else last
+                  data["etfs"][code] = {
+                      "date": str(last.get("日期","")),
+                      "shares": float(last.get("份额",0) or 0),
+                      "share_change": float(last.get("份额",0) or 0) - float(prev.get("份额",0) or 0),
+                      "size": float(last.get("规模",0) or 0)
+                  }
+              except Exception as e:
+                  data["etfs"][code] = {"error": str(e)[:80]}
+
+          # ====== 2. ETF历史净值(近10日) ======
+          for code in etf_codes:
+              try:
+                  df = ak.fund_etf_hist_em(symbol=code, period='daily', adjust='')
+                  recent = df.tail(10)[['日期','收盘','成交量','成交额']].to_dict('records')
+                  data["etfs"][code]["nav_history"] = recent
+              except:
+                  pass
+
+          # ====== 3. 行业资金流（东财API） ======
+          for indicator in ['今日','5日','10日']:
+              try:
+                  df = ak.stock_sector_fund_flow_rank(indicator=indicator, sector_type="行业资金流向")
+                  top = df.head(15)[["名称","主力净流入","涨跌幅"]].to_dict("records")
+                  data["flows"][indicator] = top
+              except Exception as e:
+                  data["flows"][f"{indicator}_error"] = str(e)[:80]
+
+          # ====== 4. 北向资金明细（东财API） ======
+          for mkt in ['沪股通','深股通']:
+              try:
+                  df = ak.stock_hsgt_hist_em(symbol=mkt)
+                  last = df.dropna(subset=['当日成交净买额']).iloc[-1] if '当日成交净买额' in df.columns else df.iloc[-1]
+                  data["northbound"][mkt] = {
+                      "date": str(last.get("日期","")),
+                      "net_buy": float(last.get("当日成交净买额",0) or 0)
+                  }
+              except Exception as e:
+                  data["northbound"][mkt] = {"error": str(e)[:80]}
+
+          # ====== 5. 融资融券（东财API） ======
+          try:
+              df = ak.stock_margin_szsh_em(start_date='20260701')
+              last = df.iloc[-1]
+              data["margin"] = {
+                  "date": str(last.get("日期","")),
+                  "balance": float(last.get("融资余额",0) or 0),
+                  "net_buy": float(last.get("融资净买入",0) or 0)
+              }
+          except Exception as e:
+              data["margin"]["error"] = str(e)[:80]
+
+          # ====== 6. PE历史分位(指数估值) ======
+          try:
+              df = ak.index_value_hist_funddb(symbol="000300", indicator="市盈率")
+              pe_recent = df.tail(20)[['日期','市盈率']].to_dict('records')
+              data["pe_history"]["000300"] = pe_recent
+          except:
+              pass
+          try:
+              df = ak.index_value_hist_funddb(symbol="000905", indicator="市盈率")
+              pe_recent = df.tail(20)[['日期','市盈率']].to_dict('records')
+              data["pe_history"]["000905"] = pe_recent
+          except:
+              pass
+
+          # ====== 7. 全球宏观概率(Polymarket+Kalshi) ======
+          s = requests.Session()
+          s.headers.update({'User-Agent':'Mozilla/5.0'})
+          # Polymarket - Fed
+          try:
+              r = s.get('https://gamma-api.polymarket.com/events?tag=fed&closed=false&limit=5', timeout=10)
+              if r.status_code == 200:
+                  events = r.json()
+                  macro_probs = []
+                  for e in events[:8]:
+                      for m in e.get('markets',[])[:1]:
+                          macro_probs.append({
+                              "title": e.get('title','?')[:80],
+                              "outcome": m.get('outcome','?')[:60],
+                              "price": m.get('outcomePrices','["?"]')
+                          })
+                  data["macro"]["polymarket_fed"] = macro_probs
+          except Exception as e:
+              data["macro"]["polymarket_error"] = str(e)[:80]
+
+          # Kalshi - Fed
+          try:
+              r = s.get('https://trading-api.kalshi.com/trade-api/v2/markets?status=open&limit=5&event_ticker=FR', timeout=10)
+              if r.status_code == 200:
+                  kalshi = r.json()
+                  kprobs = []
+                  for m in kalshi.get('markets',[])[:5]:
+                      kprobs.append({
+                          "title": m.get('title','?')[:80],
+                          "yes_bid": m.get('yes_bid',0),
+                          "yes_ask": m.get('yes_ask',0)
+                      })
+                  data["macro"]["kalshi_fed"] = kprobs
+          except Exception as e:
+              data["macro"]["kalshi_error"] = str(e)[:80]
+
+          # ====== 保存 ======
+          os.makedirs("data", exist_ok=True)
+          with open("data/full_market_data.json","w",encoding="utf-8") as f:
+              json.dump(data, f, ensure_ascii=False, indent=2, default=str)
+          print(f"Collected: {len(data['etfs'])} ETFs, {len(data['flows'])} flow periods, macro={len(data['macro'])} sources")
+          PYEOF
+
+      - name: 提交数据
+        run: |
+          git config user.name "github-actions"
+          git config user.email "actions@github.com"
+          git add data/
+          git diff --staged --quiet || (git commit -m "data: $(date +%Y-%m-%d) 全量自动采集" && git push)
